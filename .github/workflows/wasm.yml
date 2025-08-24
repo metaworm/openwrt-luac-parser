@@ -1,0 +1,95 @@
+name: Build WASM
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Build mode: app(有main函数) 或 library(导出函数给JS调用)'
+        required: true
+        default: 'app'
+        type: choice
+        options:
+          - app
+          - library
+      export_funcs:
+        description: 'library模式下导出的C函数（用逗号分隔，不带引号/下划线由emcc补全），例如：parse,init,cleanup'
+        required: false
+        default: ''
+
+jobs:
+  build-wasm:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Emscripten SDK
+        run: |
+          set -eux
+          git clone https://github.com/emscripten-core/emsdk.git
+          cd emsdk
+          # 固定版本更稳；如需最新可把 3.1.62 改为 latest
+          ./emsdk install 3.1.62
+          ./emsdk activate 3.1.62
+          echo "EMSDK=$(pwd)" >> $GITHUB_ENV
+
+      # app 模式：你的工程里有 main()，编成可运行的 JS+WASM（Node/浏览器皆可）
+      - name: Build (app mode)
+        if: ${{ inputs.mode == 'app' || github.event_name != 'workflow_dispatch' }}
+        run: |
+          set -eux
+          source "$EMSDK/emsdk_env.sh"
+          mkdir -p dist
+          # 自动把 src/ 下所有 C/C++ 源码一起编译，如路径不同请调整
+          emcc $(find src -type f \( -name '*.c' -o -name '*.cpp' \)) \
+            -O3 -s WASM=1 -s ALLOW_MEMORY_GROWTH=1 \
+            -s MODULARIZE=1 -s EXPORT_ES6=1 -s ENVIRONMENT='web,worker,node' \
+            -o dist/luac_parser.js
+
+      # library 模式：没有 main()，导出若干 C 函数供 JS 调用（使用 inputs.export_funcs）
+      - name: Build (library mode)
+        if: ${{ inputs.mode == 'library' }}
+        env:
+          EXPORT_FUNCS_RAW: ${{ inputs.export_funcs }}
+        run: |
+          set -eux
+          source "$EMSDK/emsdk_env.sh"
+          mkdir -p dist
+
+          # 把 "a,b,c" 这种转为 Emscripten 需要的 '["_a","_b","_c","_malloc","_free"]'
+          # 注意：emcc 期望下划线前缀，这里自动加 _
+          if [ -n "$EXPORT_FUNCS_RAW" ]; then
+            FUNCS=$(python3 - <<'PY'
+import os
+raw = os.environ.get("EXPORT_FUNCS_RAW","").strip()
+names = [x.strip() for x in raw.split(",") if x.strip()]
+# 默认把 malloc/free 也一起导出，方便手动内存管理
+names += ["malloc","free"]
+# 组装成 Emscripten 需要的 JSON 数组字符串
+out = "[" + ",".join(f'"_{n}"' for n in names) + "]"
+print(out)
+PY
+)
+          else
+            # 如果没填，就只导出 malloc/free，避免空导出
+            FUNCS='["_malloc","_free"]'
+          fi
+
+          emcc $(find src -type f \( -name '*.c' -o -name '*.cpp' \)) \
+            -O3 -s WASM=1 -s ALLOW_MEMORY_GROWTH=1 \
+            -s MODULARIZE=1 -s EXPORT_ES6=1 -s ENVIRONMENT='web,worker,node' \
+            -s EXPORTED_FUNCTIONS="$FUNCS" \
+            -s EXPORTED_RUNTIME_METHODS='["ccall","cwrap"]' \
+            -Wl,--no-entry \
+            -o dist/luac_parser.js
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: wasm-build
+          path: dist/*
